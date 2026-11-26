@@ -227,6 +227,7 @@ const TABLE: &[(&str, &str)] = &[
     (" (gtk-4.0'da kendi dosyan var, GTK4'e dokunulmadı)", " (you have your own files in gtk-4.0, GTK4 left untouched)"),
     ("(test) hyprpaper yeniden başlatılmadı", "(test) hyprpaper not restarted"),
     ("hyprpaper başlatılamadı: {}", "couldn't start hyprpaper: {}"),
+    ("hyprpaper başlatıldı ama yanıt vermiyor (ekran siyah kalmış olabilir)", "hyprpaper started but isn't responding (the screen may be black)"),
     ("python3 çalıştırılamadı: {}", "couldn't run python3: {}"),
 ];
 

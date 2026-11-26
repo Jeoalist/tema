@@ -333,14 +333,80 @@ pub fn set_wallpaper(img: &Path) -> Result<String, String> {
     if std::env::var_os("TEMA_NO_EXEC").is_some() {
         return Ok(t("(test) hyprpaper yeniden başlatılmadı").into());
     }
+    let fit = Regex::new(r"(?m)^\s*fit_mode\s*=\s*(\S+)")
+        .unwrap()
+        .captures(&out)
+        .map(|c| c[1].to_string())
+        .unwrap_or_else(|| "cover".into());
+    let name = img.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    // Çalışan hyprpaper'a IPC ile söyle: yeniden başlatma yok, siyah boşluk yok
+    if hyprpaper_set(img, &fit) {
+        return Ok(name);
+    }
+    // IPC yoksa (kapalı ya da soketi bozuk) yeniden başlat. Eski örnek ölmeden yenisi
+    // başlarsa ikisi aynı soketi paylaşır ve biri çıkınca IPC bozulur; önce ölmesini bekle.
     run_quiet("pkill", &["-x", "hyprpaper"]);
-    Command::new("setsid")
-        .args(["-f", "hyprpaper"])
-        .stdout(Stdio::null())
+    if !wait_until(20, || !run_quiet("pgrep", &["-x", "hyprpaper"])) {
+        run_quiet("pkill", &["-9", "-x", "hyprpaper"]);
+        wait_until(10, || !run_quiet("pgrep", &["-x", "hyprpaper"]));
+    }
+    // uwsm varsa kendi systemd birimine koy: tema'yı açan terminal kapanınca hyprpaper ölmesin
+    let mut cmd = Command::new("setsid");
+    if run_quiet("sh", &["-c", "command -v uwsm"]) {
+        cmd.args(["-f", "uwsm", "app", "--", "hyprpaper"]);
+    } else {
+        cmd.args(["-f", "hyprpaper"]);
+    }
+    cmd.stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| tf("hyprpaper başlatılamadı: {}", &[&e]))?;
-    Ok(img.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default())
+    // Ayağa kalktığını doğrula; kalkmadıysa sessizce siyah ekran bırakma, hata ver
+    if wait_until(40, || run_quiet("hyprctl", &["hyprpaper", "listactive"])) {
+        Ok(name)
+    } else {
+        Err(t("hyprpaper başlatıldı ama yanıt vermiyor (ekran siyah kalmış olabilir)").into())
+    }
+}
+
+/// hyprctl hyprpaper ile her monitörde duvar kağıdını değiştirir. hyprctl hata durumunda da
+/// 0 döndüğünden (ör. boş monitör adını sessizce yok sayar) sonuç `listactive` ile doğrulanır.
+fn hyprpaper_set(img: &Path, fit: &str) -> bool {
+    let out = |args: &[&str]| -> String {
+        Command::new("hyprctl")
+            .args(args)
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let mons: Vec<String> = Regex::new(r"(?m)^Monitor (\S+) \(ID")
+        .unwrap()
+        .captures_iter(&out(&["monitors"]))
+        .map(|c| c[1].to_string())
+        .collect();
+    if mons.is_empty() || !run_quiet("pgrep", &["-x", "hyprpaper"]) {
+        return false;
+    }
+    for m in &mons {
+        out(&["hyprpaper", "wallpaper", &format!("{m},{},{fit}", img.display())]);
+    }
+    let want = img.display().to_string();
+    wait_until(20, || {
+        let active = out(&["hyprpaper", "listactive"]);
+        mons.iter().all(|m| active.lines().any(|l| l.trim() == format!("{m}: {want}")))
+    })
+}
+
+/// `cond` doğru olana kadar 100 ms aralıklarla en fazla `tries` kez dener
+fn wait_until(tries: u32, mut cond: impl FnMut() -> bool) -> bool {
+    for _ in 0..tries {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
 }
 
 pub fn list_wallpapers() -> Vec<PathBuf> {
