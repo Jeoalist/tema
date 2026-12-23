@@ -20,6 +20,7 @@ English by default. Switch to **Türkçe** under *Settings → Language* (the wi
 ## Palette sources
 
 - **Otomatik** — palette generated from the wallpaper (calls the AGS `theme-generator.py` so results match exactly). AGS keeps regenerating on wallpaper change.
+- **Video wallpapers** — when jelpaper (from the jelwindo project) is installed, `mp4 webm mkv mov m4v gif` files in `~/wallpapers` are listed too. The thumbnail and the palette come from a still frame, and `hyprpaper.conf` gets that still so tools that read it keep working.
 - **Presets** — Catppuccin Mocha/Macchiato, Tokyo Night, Rosé Pine, Kanagawa, Gruvbox, Nord, Dracula, Everforest, One Dark.
 - **Installed GTK themes** — scanned from `/usr/share/themes`, `~/.themes`, `~/.local/share/themes` (watched live: newly installed themes appear automatically). The palette is read from the theme's `@define-color`s and the theme itself gets applied.
 - **Manual** — edit any of the 12 colors.
@@ -32,6 +33,7 @@ Presets / GTK themes / manual edits *lock* the palette (`~/.config/tema/mode = m
 |---|---|
 | AGS | writes `colors.css` + compiles `style.css` from `style.template.css`, live `reload-css` |
 | Hyprland | border gradient in `hyprland.lua`, `hyprctl reload` |
+| jelwindo | `active_border` / `inactive_border` under `[colors]` in `config.toml`; no reload needed, jelwindo watches the file |
 | Ghostty | `tema-colors.ghostty` (bg, fg, 16 ANSI) included from `config.ghostty`, live reload via `SIGUSR2` |
 | Waybar | replaces `@define-color` values in `style.css` |
 | Fuzzel | `[colors]` in `fuzzel.ini` |
@@ -41,11 +43,32 @@ Presets / GTK themes / manual edits *lock* the palette (`~/.config/tema/mode = m
 
 Every file is backed up to `<file>.tema-bak` on first write; "restore backups" is in the Targets tab.
 
+## Boot (systemd-boot + UKI)
+
+The Boot tab is saved separately with its own button, because the files belong to root (one `pkexec` prompt; a polkit agent is started if none is running):
+
+- **Boot splash** — the image `systemd-stub` shows while the kernel loads: Arch logo, the selected wallpaper, any image, or none. Images are cropped to the screen size and converted to a 24-bit BMP at `/usr/local/share/tema/splash.bmp`; `--splash` is set in `default_options` of every `/etc/mkinitcpio.d/*.preset` that builds a UKI, then `mkinitcpio -p <preset>` rebuilds it.
+- **Boot menu** — `timeout`, `default` and `console-mode` in `/boot/loader/loader.conf`.
+
+`loader.conf` and presets are backed up to `<file>.tema-bak` on first write. GRUB is not supported.
+
+## jelwindo
+
+Tema is also the settings app for the jelwindo Wayland compositor (`tema --page jelwindo`). The Jelwindo tab edits every section of `$XDG_CONFIG_HOME/jelwindo/config.toml`: general, colors, keyboard, mouse, touchpad, cursor, displays, shortcuts, window rules, environment and startup commands.
+
+- **Shortcuts** — press *Capture*, then the keys. The key is stored by its unshifted name, so Turkish `i` and `ı` stay distinct (`SUPER+i`, `SUPER+idotless`).
+- Changes are written when you press *Save*. Comments, layout and unknown keys are kept, and the first write creates `config.toml.tema-bak`.
+- The file is re-read before saving. Changes made elsewhere in the meantime are kept; if the same list was edited in both places nothing is written.
+- A file with a syntax error is shown with the error and never overwritten.
+- If there is no file, Tema offers to create one from jelwindo's `config.example.toml`, or a small built-in default.
+
+The tab appears when the config file, the `jelwindo` binary or its example config is found, or when running under jelwindo. Everything else keeps working there: wallpapers go through hyprpaper, and `hyprctl` errors are not fatal.
+
 ## CLI
 
 ```
 tema                         open the UI
-tema --page presets          open on a page (wall|presets|colors|targets|settings)
+tema --page presets          open on a page (wall|presets|colors|targets|boot|panel|jelwindo|settings)
 tema --list                  list presets and installed GTK themes
 tema --install               install to ~/.local/bin + app menu
 tema --uninstall             remove binary, menu entry and icon

@@ -110,6 +110,7 @@ impl Palette {
         const PY: &str = "import importlib.util,sys\n\
 s=importlib.util.spec_from_file_location('g',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\n\
 for k,v in m.generate_palette(sys.argv[2]).items(): print(f'{k}={v}')";
+        let image = crate::targets::still(image)?;
         let out = Command::new("python3")
             .arg("-I")
             .arg("-c")

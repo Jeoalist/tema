@@ -1,7 +1,11 @@
+mod boot;
 mod desktop;
 mod gtk_themes;
 mod i18n;
+mod jelwindo;
+mod jelwindo_conf;
 mod palette;
+mod panel;
 mod targets;
 
 use adw::prelude::*;
@@ -95,7 +99,7 @@ fn main() -> glib::ExitCode {
             return glib::ExitCode::SUCCESS;
         }
         Some("-h" | "--help") => {
-            out!("{}", t("tema                  arayüzü açar\ntema --list           hazır temaları listeler\ntema --apply <tema>   hazır temayı arayüzsüz uygular (palet kilitlenir)\ntema --page <wall|presets|colors|targets|settings>  arayüzü o sayfada açar\ntema --apply auto     mevcut duvar kağıdından üretip uygular (otomatik mod)\ntema --apply gtk:<id>   kurulu GTK temasını ve paletini uygular\ntema --install        ~/.local/bin + uygulama menüsüne (fuzzel vb.) kurar\ntema --uninstall      menü kaydını, ikonu ve ~/.local/bin/tema dosyasını kaldırır\n\nDil: TEMA_LANG=tr|en"));
+            out!("{}", t("tema                  arayüzü açar\ntema --list           hazır temaları listeler\ntema --apply <tema>   hazır temayı arayüzsüz uygular (palet kilitlenir)\ntema --page <wall|presets|colors|targets|boot|panel|jelwindo|settings>  arayüzü o sayfada açar\ntema --apply auto     mevcut duvar kağıdından üretip uygular (otomatik mod)\ntema --apply gtk:<id>   kurulu GTK temasını ve paletini uygular\ntema --install        ~/.local/bin + uygulama menüsüne (fuzzel vb.) kurar\ntema --uninstall      menü kaydını, ikonu ve ~/.local/bin/tema dosyasını kaldırır\n\nDil: TEMA_LANG=tr|en"));
             return glib::ExitCode::SUCCESS;
         }
         _ => {}
@@ -111,6 +115,12 @@ fn main() -> glib::ExitCode {
     // Menü kaydı yoksa ya da bozuksa sessizce kur (fuzzel'da görünsün)
     desktop::ensure_entry();
     let app = adw::Application::builder().application_id(APP_ID).flags(flags).build();
+    // Tema zaten açıksa sayfa isteğini ona ilet; aşağıdaki run pencereyi öne getirir
+    if let Some(p) = &page {
+        if app.register(gio::Cancellable::NONE).is_ok() && app.is_remote() {
+            app.activate_action("page", Some(&p.to_variant()));
+        }
+    }
     app.connect_activate(move |app| build(app, page.clone()));
     // Kendi argümanlarımızı GApplication'a geçirme
     app.run_with_args(&args[..1])
@@ -136,6 +146,7 @@ fn load_texture(path: PathBuf, w: i32, h: i32, pic: gtk::Picture) {
 fn load_texture_with(path: PathBuf, w: i32, h: i32, done: impl Fn(&gdk::MemoryTexture) + 'static) {
     glib::spawn_future_local(async move {
         let res = gio::spawn_blocking(move || {
+            let path = targets::still(&path).unwrap_or(path);
             let pb = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, w, h, true).ok()?;
             Some((pb.read_pixel_bytes(), pb.width(), pb.height(), pb.rowstride(), pb.has_alpha()))
         })
@@ -751,6 +762,242 @@ fn page_targets(ui: &U) -> gtk::Widget {
     page.upcast()
 }
 
+// ------------------------------------------------------------------ açılış
+
+/// Açılış resmi seçenekleri (ComboRow sırası)
+const SPLASH_OPTS: [&str; 4] = ["Arch logosu", "Seçili duvar kağıdı", "Başka bir resim…", "Resim yok"];
+
+fn page_boot(ui: &U) -> gtk::Widget {
+    let page = adw::PreferencesPage::new();
+    if !boot::available() {
+        let g = adw::PreferencesGroup::builder()
+            .title(t("Açılış"))
+            .description(&tf("systemd-boot bulunamadı ({}). Şimdilik yalnızca systemd-boot + UKI destekleniyor.", &[&boot::LOADER]))
+            .build();
+        page.add(&g);
+        return page.upcast();
+    }
+
+    // --- açılış resmi
+    let splash_g = adw::PreferencesGroup::builder()
+        .title(t("Açılış resmi"))
+        .description(t("Önyükleyiciden sonra, sistem yüklenirken ekranda görünen resim. Kaydedince UKI yeniden oluşturulur."))
+        .build();
+    let pic = gtk::Picture::new();
+    pic.set_content_fit(gtk::ContentFit::Contain);
+    pic.set_size_request(-1, 180);
+    pic.add_css_class("wp-thumb");
+    pic.set_margin_bottom(12);
+    splash_g.add(&pic);
+
+    let cur = boot::current_splash();
+    let initial: u32 = match &cur {
+        None => 3,
+        Some(p) if p == std::path::Path::new(boot::ARCH_SPLASH) => 0,
+        Some(_) => 2,
+    };
+    let names: Vec<&str> = SPLASH_OPTS.iter().map(|s| t(s)).collect();
+    let combo = adw::ComboRow::builder()
+        .title(t("Resim"))
+        .subtitle(match &cur {
+            Some(p) => p.display().to_string(),
+            None => t("şu an resim yok").to_string(),
+        })
+        .model(&gtk::StringList::new(&names))
+        .selected(initial)
+        .build();
+    splash_g.add(&combo);
+    page.add(&splash_g);
+
+    // Seçime göre önizleme; özel resim yolu burada tutulur
+    let custom: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(cur.clone().filter(|_| initial == 2)));
+    let show = {
+        let ui = ui.clone();
+        let pic = pic.clone();
+        let custom = custom.clone();
+        move |sel: u32| {
+            let path = match sel {
+                0 => Some(PathBuf::from(boot::ARCH_SPLASH)),
+                1 => ui.state.borrow().wallpaper.clone(),
+                2 => custom.borrow().clone(),
+                _ => None,
+            };
+            match path {
+                Some(p) => load_texture(p, 640, 400, pic.clone()),
+                None => pic.set_paintable(gdk::Paintable::NONE),
+            }
+        }
+    };
+    show(initial);
+    {
+        let ui = ui.clone();
+        let custom = custom.clone();
+        let show = show.clone();
+        combo.connect_selected_notify(move |r| {
+            let sel = r.selected();
+            if sel != 2 {
+                show(sel);
+                return;
+            }
+            // Dosya seçtir; vazgeçerse önceki özel resim (yoksa Arch logosu) kalsın
+            let dialog = gtk::FileDialog::builder().title(t("Açılış resmi seç")).modal(true).build();
+            let filter = gtk::FileFilter::new();
+            filter.add_pixbuf_formats();
+            filter.set_name(Some(t("Resimler")));
+            let filters = gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            dialog.set_filters(Some(&filters));
+            let win = ui.window.borrow().clone();
+            let custom = custom.clone();
+            let show = show.clone();
+            let r = r.clone();
+            dialog.open(win.as_ref(), gio::Cancellable::NONE, move |res| {
+                match res.ok().and_then(|f| f.path()) {
+                    Some(p) => {
+                        r.set_subtitle(&p.display().to_string());
+                        *custom.borrow_mut() = Some(p);
+                        show(2);
+                    }
+                    None if custom.borrow().is_some() => show(2),
+                    None => r.set_selected(0),
+                }
+            });
+        });
+    }
+
+    // --- menü (loader.conf)
+    let src = boot::read_loader_src();
+    let lc = boot::parse_loader(&src);
+    let menu_g = adw::PreferencesGroup::builder()
+        .title(t("Önyükleme menüsü"))
+        .description(&tf("systemd-boot · {}", &[&boot::LOADER]))
+        .build();
+    let timeout = adw::SpinRow::builder()
+        .title(t("Bekleme süresi (saniye)"))
+        .subtitle(t("0: menü gizli; açılışta Boşluk'a basılı tutunca görünür"))
+        .adjustment(&gtk::Adjustment::new(lc.timeout.unwrap_or(0) as f64, 0.0, 60.0, 1.0, 5.0, 0.0))
+        .build();
+    menu_g.add(&timeout);
+
+    let mut def_vals: Vec<Option<String>> = vec![None, Some("@saved".into())];
+    let mut def_names: Vec<String> = vec![t("İlk giriş (sistem varsayılanı)").into(), t("Son seçilen").into()];
+    for e in boot::entries() {
+        def_names.push(e.clone());
+        def_vals.push(Some(e));
+    }
+    if let Some(d) = &lc.default {
+        if !def_vals.contains(&Some(d.clone())) {
+            def_names.push(d.clone());
+            def_vals.push(Some(d.clone()));
+        }
+    }
+    let def_sel = def_vals.iter().position(|v| *v == lc.default).unwrap_or(0) as u32;
+    let def_strs: Vec<&str> = def_names.iter().map(|s| s.as_str()).collect();
+    let default = adw::ComboRow::builder()
+        .title(t("Varsayılan giriş"))
+        .model(&gtk::StringList::new(&def_strs))
+        .selected(def_sel)
+        .build();
+    menu_g.add(&default);
+
+    let mut cm_vals: Vec<Option<String>> = vec![None, Some("max".into()), Some("auto".into()), Some("0".into()), Some("1".into())];
+    let mut cm_names: Vec<String> =
+        vec![t("Firmware'e bırak").into(), t("En yüksek çözünürlük").into(), t("Otomatik").into(), "80×25".into(), "80×50".into()];
+    if let Some(c) = &lc.console_mode {
+        if c == "keep" {
+            cm_vals[0] = Some("keep".into());
+        } else if !cm_vals.contains(&Some(c.clone())) {
+            cm_names.push(c.clone());
+            cm_vals.push(Some(c.clone()));
+        }
+    }
+    let cm_sel = cm_vals.iter().position(|v| *v == lc.console_mode).unwrap_or(0) as u32;
+    let cm_strs: Vec<&str> = cm_names.iter().map(|s| s.as_str()).collect();
+    let console = adw::ComboRow::builder()
+        .title(t("Menü ekran modu"))
+        .model(&gtk::StringList::new(&cm_strs))
+        .selected(cm_sel)
+        .build();
+    menu_g.add(&console);
+    page.add(&menu_g);
+
+    // --- kaydet
+    let save_g = adw::PreferencesGroup::builder()
+        .description(t("Yönetici şifresi sorulur. Değiştirilen dosyalar ilk seferde .tema-bak olarak yedeklenir."))
+        .build();
+    let save = adw::ButtonRow::builder().title(t("Açılış ayarlarını kaydet")).start_icon_name("document-save-symbolic").build();
+    save.add_css_class("suggested-action");
+    save_g.add(&save);
+    page.add(&save_g);
+
+    let ui = ui.clone();
+    save.connect_activated(move |btn| {
+        let lc_new = boot::Loader {
+            timeout: Some(timeout.value() as u32),
+            default: def_vals.get(default.selected() as usize).cloned().flatten(),
+            console_mode: cm_vals.get(console.selected() as usize).cloned().flatten(),
+        };
+        let cur_src = boot::read_loader_src();
+        let rendered = boot::render_loader(&cur_src, &lc_new);
+        let loader = (rendered != cur_src).then_some(rendered);
+        let now = boot::current_splash();
+        let splash = match combo.selected() {
+            0 if now.as_deref() == Some(std::path::Path::new(boot::ARCH_SPLASH)) => boot::Splash::Keep,
+            0 => boot::Splash::Arch,
+            1 => match ui.state.borrow().wallpaper.clone() {
+                Some(w) => match targets::still(&w) {
+                    Ok(w) => boot::Splash::Image(w),
+                    Err(e) => return toast(&ui, &e),
+                },
+                None => {
+                    toast(&ui, t("Duvar kağıdı bulunamadı"));
+                    return;
+                }
+            },
+            2 => match custom.borrow().clone() {
+                // Zaten kurulu olan resim yeniden seçilmediyse dokunma
+                Some(p) if Some(&p) == now.as_ref() => boot::Splash::Keep,
+                Some(p) => boot::Splash::Image(p),
+                None => boot::Splash::Keep,
+            },
+            _ if now.is_none() => boot::Splash::Keep,
+            _ => boot::Splash::None,
+        };
+        let rebuilds = !matches!(splash, boot::Splash::Keep);
+        btn.set_sensitive(false);
+        btn.set_title(if rebuilds { t("Kaydediliyor… (UKI yeniden oluşturuluyor)") } else { t("Kaydediliyor…") });
+        let ui = ui.clone();
+        let btn = btn.clone();
+        let combo = combo.clone();
+        glib::spawn_future_local(async move {
+            let res = gio::spawn_blocking(move || boot::save(loader, splash))
+                .await
+                .unwrap_or_else(|_| Err(t("beklenmeyen hata").into()));
+            btn.set_sensitive(true);
+            btn.set_title(t("Açılış ayarlarını kaydet"));
+            match res {
+                Ok(msg) => {
+                    if let Some(p) = boot::current_splash() {
+                        combo.set_subtitle(&p.display().to_string());
+                    } else {
+                        combo.set_subtitle(t("şu an resim yok"));
+                    }
+                    toast(&ui, &tf("Kaydedildi: {}", &[&msg]));
+                }
+                Err(e) => {
+                    let d = adw::AlertDialog::new(Some(t("Açılış ayarları kaydedilemedi")), Some(&e));
+                    d.add_response("ok", t("Tamam"));
+                    if let Some(w) = ui.window.borrow().as_ref() {
+                        d.present(Some(w));
+                    }
+                }
+            }
+        });
+    });
+
+    page.upcast()
+}
+
 /// Pencereyi kapatıp aynı sayfada yeniden kurar (dil değişimi için)
 fn rebuild(ui: &U) {
     let Some(win) = ui.window.borrow().clone() else { return };
@@ -819,6 +1066,7 @@ fn restore_backups() -> usize {
     let files = [
         cfg("ags/colors.css"), cfg("ags/style.css"), cfg("hypr/hyprland.lua"), cfg("ghostty/config.ghostty"),
         cfg("waybar/style.css"), cfg("fuzzel/fuzzel.ini"), cfg("starship.toml"), cfg("hypr/hyprpaper.conf"),
+        jelwindo_conf::path(),
     ];
     let mut n = 0;
     for f in files {
@@ -1000,6 +1248,17 @@ fn build(app: &adw::Application, page: Option<String>) {
     stack.add_titled_with_icon(&page_presets(&ui), Some("presets"), t("Hazır Temalar"), "applications-graphics-symbolic");
     stack.add_titled_with_icon(&page_colors(&ui), Some("colors"), t("Renkler"), "preferences-color-symbolic");
     stack.add_titled_with_icon(&page_targets(&ui), Some("targets"), t("Hedefler"), "emblem-system-symbolic");
+    stack.add_titled_with_icon(&page_boot(&ui), Some("boot"), t("Açılış"), "system-reboot-symbolic");
+    if panel::available() {
+        let ui2 = ui.clone();
+        let page = panel::page(move |m| toast(&ui2, m));
+        stack.add_titled_with_icon(&page, Some("panel"), t("Panel"), "view-app-grid-symbolic");
+    }
+    if jelwindo::available() || page.as_deref() == Some("jelwindo") {
+        let ui2 = ui.clone();
+        let page = jelwindo::page(move |m| toast(&ui2, m));
+        stack.add_titled_with_icon(&page, Some("jelwindo"), "Jelwindo", "video-display-symbolic");
+    }
     stack.add_titled_with_icon(&page_settings(&ui), Some("settings"), t("Ayarlar"), "preferences-system-symbolic");
 
     let header = adw::HeaderBar::new();
@@ -1031,6 +1290,16 @@ fn build(app: &adw::Application, page: Option<String>) {
         .content(&ui.toasts)
         .build();
     *ui.window.borrow_mut() = Some(window.clone());
+    // Sekme çoksa adlar "Duvar K…" diye kısalmasın: simge üstte, ad altta (dar pencere kuralı sonra gelir, onu ezer)
+    if stack.pages().n_items() > 6 {
+        let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            1400.0,
+            adw::LengthUnit::Sp,
+        ));
+        bp.add_setter(&switcher, "policy", Some(&adw::ViewSwitcherPolicy::Narrow.to_value()));
+        window.add_breakpoint(bp);
+    }
     // Dar pencerede (ör. döşenmiş yarım ekran) önizlemeyi gizle
     let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
@@ -1048,6 +1317,21 @@ fn build(app: &adw::Application, page: Option<String>) {
     if let Some(p) = page {
         stack.set_visible_child_name(&p);
     }
+    // İkinci `tema --page <ad>` çağrısı bu pencerede sayfayı değiştirir
+    let act = gio::SimpleAction::new("page", Some(glib::VariantTy::STRING));
+    {
+        let (app, window, stack) = (app.clone(), window.clone(), stack.clone());
+        act.connect_activate(move |_, v| {
+            let Some(p) = v.and_then(|v| v.get::<String>()) else { return };
+            if stack.child_by_name(&p).is_some() {
+                stack.set_visible_child_name(&p);
+            } else if p == "jelwindo" {
+                window.destroy();
+                build(&app, Some(p));
+            }
+        });
+    }
+    app.add_action(&act);
     refresh(&ui);
     window.present();
 }

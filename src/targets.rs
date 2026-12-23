@@ -19,6 +19,7 @@ pub fn cfg(rel: &str) -> PathBuf {
 pub enum Target {
     Ags,
     Hyprland,
+    Jelwindo,
     Ghostty,
     Waybar,
     Fuzzel,
@@ -27,9 +28,10 @@ pub enum Target {
     Sddm,
 }
 
-pub const ALL: [Target; 8] = [
+pub const ALL: [Target; 9] = [
     Target::Ags,
     Target::Hyprland,
+    Target::Jelwindo,
     Target::Ghostty,
     Target::Waybar,
     Target::Fuzzel,
@@ -43,6 +45,7 @@ impl Target {
         match self {
             Target::Ags => t("AGS (bar, kontrol merkezi, Gemini)"),
             Target::Hyprland => t("Hyprland pencere kenarlıkları"),
+            Target::Jelwindo => t("Jelwindo pencere kenarlıkları"),
             Target::Ghostty => "Ghostty terminal",
             Target::Waybar => "Waybar",
             Target::Fuzzel => t("Fuzzel başlatıcı"),
@@ -55,6 +58,7 @@ impl Target {
         match self {
             Target::Ags => cfg("ags/colors.css"),
             Target::Hyprland => cfg("hypr/hyprland.lua"),
+            Target::Jelwindo => crate::jelwindo_conf::path(),
             Target::Ghostty => cfg("ghostty/config.ghostty"),
             Target::Waybar => cfg("waybar/style.css"),
             Target::Fuzzel => cfg("fuzzel/fuzzel.ini"),
@@ -82,6 +86,7 @@ impl Target {
         match self {
             Target::Ags => ags(p, source),
             Target::Hyprland => hyprland(p),
+            Target::Jelwindo => jelwindo(p),
             Target::Ghostty => ghostty(p),
             Target::Waybar => waybar(p),
             Target::Fuzzel => fuzzel(p),
@@ -164,8 +169,16 @@ fn hyprland(p: &Palette) -> Result<String, String> {
     let out = act.replacen(&src, 1, a_line.as_str()).to_string();
     let out = ina.replacen(&out, 1, i_line.as_str()).to_string();
     write(&path, &out)?;
-    run_quiet("hyprctl", &["reload"]);
-    Ok(t("kenarlıklar güncellendi, hyprctl reload").into())
+    let ok = run_quiet("hyprctl", &["reload"]);
+    Ok(if ok { t("kenarlıklar güncellendi, hyprctl reload") } else { t("yazıldı (Hyprland çalışmıyor)") }.into())
+}
+
+/// jelwindo dosyayı izler; yeniden yükleme komutu gerekmez. Tek renk alır, gradyan yok.
+fn jelwindo(p: &Palette) -> Result<String, String> {
+    let path = crate::jelwindo_conf::path();
+    let out = crate::jelwindo_conf::set_colors(&read(&path)?, &p.accent().hex(), &p.hover().hex())?;
+    write(&path, &out)?;
+    Ok(t("kenarlık renkleri yazıldı, jelwindo kendisi uygular").into())
 }
 
 fn ghostty(p: &Palette) -> Result<String, String> {
@@ -317,7 +330,63 @@ fn link_gtk4(theme_dir: &Path) -> String {
 
 // ---------------------------------------------------------------- duvar kağıdı
 
+const VIDEO_EXT: [&str; 6] = ["mp4", "webm", "mkv", "mov", "m4v", "gif"];
+
+fn has_ext(p: &Path, list: &[&str]) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| list.contains(&e.to_lowercase().as_str()))
+}
+/// jelpaper'ın oynattığı, resim kitaplıklarının açamadığı dosyalar
+pub fn is_video(p: &Path) -> bool {
+    has_ext(p, &VIDEO_EXT)
+}
+
+/// jelpaper komutunun çıktısı; kurulu ya da çalışır değilse hata
+fn jelpaper(args: &[&std::ffi::OsStr]) -> Result<String, String> {
+    let o = Command::new("jelpaper").args(args).output().map_err(|e| format!("jelpaper: {e}"))?;
+    if o.status.success() {
+        return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string());
+    }
+    Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+}
+fn jelpaper_installed() -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("jelpaper").is_file()))
+}
+fn jelpaper_running() -> bool {
+    std::env::var_os("TEMA_NO_EXEC").is_none() && jelpaper(&["status".as_ref()]).is_ok()
+}
+
+/// Önizleme ve palet için resim: videoda önbelleğe çıkarılmış bir kare, resimde dosyanın kendisi
+pub fn still(p: &Path) -> Result<PathBuf, String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if !is_video(p) {
+        return Ok(p.to_path_buf());
+    }
+    let m = fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let mut h = DefaultHasher::new();
+    (p, m.len(), m.modified().ok()).hash(&mut h);
+    let dir = home().join(".cache/tema/kare");
+    let out = dir.join(format!("{:016x}.png", h.finish()));
+    if !out.exists() {
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Aynı kareyi iki iş parçacığı birden isteyebilir; yarım dosya görünmesin
+        static NO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = dir.join(format!("{}-{n}.tmp", std::process::id()));
+        let r = jelpaper(&["frame".as_ref(), tmp.as_ref(), "--file".as_ref(), p.as_ref(), "--width".as_ref(), "1920".as_ref()]);
+        if let Err(e) = r.and_then(|_| fs::rename(&tmp, &out).map_err(|e| e.to_string())) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(out)
+}
+
 pub fn current_wallpaper() -> Option<PathBuf> {
+    if std::env::var_os("TEMA_NO_EXEC").is_none()
+        && let Ok(p) = jelpaper(&["current".as_ref()])
+    {
+        return Some(PathBuf::from(p)).filter(|p| p.exists());
+    }
     let conf = fs::read_to_string(cfg("hypr/hyprpaper.conf")).ok()?;
     let re = Regex::new(r"(?m)^\s*path\s*=\s*(\S+)").unwrap();
     re.captures(&conf).map(|c| PathBuf::from(&c[1])).filter(|p| p.exists())
@@ -325,10 +394,19 @@ pub fn current_wallpaper() -> Option<PathBuf> {
 
 pub fn set_wallpaper(img: &Path) -> Result<String, String> {
     let path = cfg("hypr/hyprpaper.conf");
-    let src = read(&path)?;
+    let video = is_video(img);
+    let jel = jelpaper_running();
+    // hyprpaper.conf'a videonun karesi yazılır: onu okuyan AGS ve hyprpaper video açamaz
+    let shown = still(img)?;
+    let src = match read(&path) {
+        Err(_) if jel || video => String::new(),
+        r => r?,
+    };
     let re = Regex::new(r"(?m)^(\s*path\s*=\s*)\S+").unwrap();
-    let out = re.replace_all(&src, format!("${{1}}{}", img.display()).as_str()).to_string();
-    write(&path, &out)?;
+    let out = re.replace_all(&src, format!("${{1}}{}", shown.display()).as_str()).to_string();
+    if !out.is_empty() {
+        write(&path, &out)?;
+    }
     let _ = fs::write(home().join(".cache/wallpapers/last"), img.display().to_string());
     if std::env::var_os("TEMA_NO_EXEC").is_some() {
         return Ok(t("(test) hyprpaper yeniden başlatılmadı").into());
@@ -339,6 +417,12 @@ pub fn set_wallpaper(img: &Path) -> Result<String, String> {
         .map(|c| c[1].to_string())
         .unwrap_or_else(|| "cover".into());
     let name = img.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    if jel || video {
+        if !jel {
+            start_jelpaper()?;
+        }
+        return jelpaper(&["set".as_ref(), img.as_ref(), "--fit".as_ref(), fit.as_ref()]).map(|_| name);
+    }
     // Çalışan hyprpaper'a IPC ile söyle: yeniden başlatma yok, siyah boşluk yok
     if hyprpaper_set(img, &fit) {
         return Ok(name);
@@ -352,7 +436,8 @@ pub fn set_wallpaper(img: &Path) -> Result<String, String> {
     }
     // uwsm varsa kendi systemd birimine koy: tema'yı açan terminal kapanınca hyprpaper ölmesin
     let mut cmd = Command::new("setsid");
-    if run_quiet("sh", &["-c", "command -v uwsm"]) {
+    let uwsm = run_quiet("sh", &["-c", "command -v uwsm"]);
+    if uwsm {
         cmd.args(["-f", "uwsm", "app", "--", "hyprpaper"]);
     } else {
         cmd.args(["-f", "hyprpaper"]);
@@ -361,12 +446,37 @@ pub fn set_wallpaper(img: &Path) -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| tf("hyprpaper başlatılamadı: {}", &[&e]))?;
+    let alive = || run_quiet("pgrep", &["-x", "hyprpaper"]);
+    // uwsm ile başlatılmamış oturumda (ör. jelwindo) uwsm app başarısız olabilir: doğrudan başlat
+    if uwsm && !wait_until(20, alive) {
+        let _ = Command::new("setsid").args(["-f", "hyprpaper"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+    // hyprctl hiç yanıt vermiyorsa IPC ile doğrulanamaz; hyprpaper ayaktaysa resmi conf'tan okumuştur
+    if !run_quiet("hyprctl", &["monitors"]) {
+        return if wait_until(20, alive) { Ok(name) } else { Err(t("hyprpaper başlatılamadı").into()) };
+    }
     // Ayağa kalktığını doğrula; kalkmadıysa sessizce siyah ekran bırakma, hata ver
     if wait_until(40, || run_quiet("hyprctl", &["hyprpaper", "listactive"])) {
         Ok(name)
     } else {
         Err(t("hyprpaper başlatıldı ama yanıt vermiyor (ekran siyah kalmış olabilir)").into())
     }
+}
+
+/// Video seçildi ama jelpaper çalışmıyor: hyprpaper'ın yerine onu başlat
+fn start_jelpaper() -> Result<(), String> {
+    if !jelpaper_installed() {
+        return Err(t("video duvar kağıdı için jelpaper gerekir").into());
+    }
+    run_quiet("pkill", &["-x", "hyprpaper"]);
+    wait_until(20, || !run_quiet("pgrep", &["-x", "hyprpaper"]));
+    Command::new("setsid")
+        .args(["-f", "jelpaper"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("jelpaper: {e}"))?;
+    if wait_until(40, jelpaper_running) { Ok(()) } else { Err(t("jelpaper başlatılamadı").into()) }
 }
 
 /// hyprctl hyprpaper ile her monitörde duvar kağıdını değiştirir. hyprctl hata durumunda da
@@ -410,16 +520,14 @@ fn wait_until(tries: u32, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 pub fn list_wallpapers() -> Vec<PathBuf> {
+    let videos = jelpaper_installed();
     let mut v: Vec<PathBuf> = fs::read_dir(home().join("wallpapers"))
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| matches!(e.to_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp"))
-                .unwrap_or(false)
+            has_ext(p, &["jpg", "jpeg", "png", "webp"]) || (videos && is_video(p))
         })
         .collect();
     v.sort();
@@ -443,4 +551,17 @@ pub fn set_mode(manual: bool) {
 }
 pub fn is_manual() -> bool {
     fs::read_to_string(mode_file()).map(|s| s.trim() == "manual").unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_extensions() {
+        assert!(is_video(Path::new("/a/b.MP4")) && is_video(Path::new("x.gif")));
+        assert!(!is_video(Path::new("/a/mp4")) && !is_video(Path::new("a.png")));
+        assert_eq!(still(Path::new("/yok/a.png")).unwrap(), Path::new("/yok/a.png"));
+        assert!(still(Path::new("/yok/a.mp4")).is_err());
+    }
 }
