@@ -148,7 +148,7 @@ impl Val {
         match self {
             Val::Bool(_) => item.as_bool().map(Val::Bool),
             Val::Int(_) => item.as_integer().map(Val::Int),
-            Val::Num(_) => item.as_float().or_else(|| item.as_integer().map(|i| i as f64)).map(Val::Num),
+            Val::Num(_) => item.as_float().or_else(|| item.as_integer().map(|i| i as f64)).filter(|f| f.is_finite()).map(Val::Num),
             // jelwindo `arg = 3` gibi sayıları da metin sayar
             Val::Str(_) => item.as_str().map(str::to_string).or_else(|| item.as_integer().map(|i| i.to_string())).map(Val::Str),
         }
@@ -166,6 +166,18 @@ impl Val {
 /// Tablodaki değer; yoksa ya da türü yanlışsa `def`
 pub fn value(tbl: Option<&dyn TableLike>, key: &str, def: &Val) -> Val {
     tbl.and_then(|t| t.get(key)).and_then(|i| def.read_like(i)).unwrap_or_else(|| def.clone())
+}
+
+/// Anahtar dosyada var ama türü yanlışsa (sayfa varsayılanı gösterir) dosyadaki yazımı
+pub fn unreadable(tbl: Option<&dyn TableLike>, key: &str, def: &Val) -> Option<String> {
+    let item = tbl?.get(key)?;
+    def.read_like(item).is_none().then(|| item.to_string().trim().to_string())
+}
+
+/// Ekrandaki yuvarlanmış sayıdan dosyaya yazılacak değer (1/`scale` hassasiyetle). Odak değişince
+/// GTK gösterdiği metni yeniden okur; daha hassas olan eski değer bu yüzden değişmesin.
+pub fn snap(shown: f64, old: f64, scale: f64) -> f64 {
+    if (shown - old).abs() * scale <= 0.5 + 1e-6 { old } else { (shown * scale).round() / scale }
 }
 
 pub fn section<'a>(doc: &'a DocumentMut, sec: &[&str]) -> Option<&'a dyn TableLike> {
@@ -1006,6 +1018,34 @@ opacity = 0.8
         }
         let d = parse("arg = 3\n").unwrap();
         assert_eq!(value(Some(d.as_table()), "arg", &s("")), s("3"));
+    }
+
+    #[test]
+    fn snap_round_trips() {
+        for i in 1000..=10_000 {
+            let v: f64 = format!("0.{i:04}").parse().unwrap();
+            let v = if i == 10_000 { 1.0 } else { v };
+            assert_eq!(snap(v * 100.0 / 100.0, 0.0, 10_000.0), v);
+        }
+        // Ekranda 66,67 görünen 0.666666 dokunulmadan kalır; gerçek değişiklik yazılır
+        assert_eq!(snap(0.6667, 0.666666, 10_000.0), 0.666666);
+        assert_eq!(snap(0.6767, 0.666666, 10_000.0), 0.6767);
+        assert_eq!(snap(1.33, 1.3333, 100.0), 1.3333);
+        assert_eq!(snap(1.12, 1.125, 100.0), 1.125);
+    }
+
+    #[test]
+    fn unknown_values_are_shown_and_kept() {
+        let src = "[general]\nlayout = \"spiral\"\ngaps_in = \"x\"\n[scroll]\ncolumn_width = nan # bozuk\n";
+        let mut ses = Session::open(src).unwrap();
+        let (general, scr) = (section(&ses.doc, &["general"]), section(&ses.doc, &["scroll"]));
+        assert_eq!(value(general, "layout", &s("dwindle")), s("spiral"));
+        assert_eq!(unreadable(general, "layout", &s("dwindle")), None);
+        assert_eq!(unreadable(general, "gaps_in", &Val::Int(1)).as_deref(), Some("\"x\""));
+        assert!(unreadable(scr, "column_width", &Val::Num(0.6667)).is_some());
+        assert_eq!(unreadable(general, "yok", &Val::Int(1)), None);
+        ses.set(&["general"], "gaps_out", Val::Int(3), &Val::Int(10)).unwrap();
+        assert_eq!(ses.doc.to_string(), src.replace("[scroll]", "gaps_out = 3\n[scroll]"));
     }
 
     #[test]

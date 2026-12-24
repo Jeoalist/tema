@@ -21,8 +21,11 @@ enum Kind {
     Int(i64, i64, i64, i64),
     /// varsayılan, alt sınır, üst sınır, adım
     Num(f64, f64, f64, f64),
+    /// Dosyada 0..1 arası oran, ekranda yüzde. Varsayılan, alt sınır, üst sınır (oran olarak)
+    Percent(f64, f64, f64),
     Text(&'static str),
-    Choice(&'static str, &'static [&'static str]),
+    /// varsayılan, (config değeri, açıklama)
+    Choice(&'static str, &'static [(&'static str, &'static str)]),
     Color(&'static str),
 }
 
@@ -31,7 +34,7 @@ impl Kind {
         match self {
             Kind::Bool(b) => Val::Bool(*b),
             Kind::Int(d, ..) => Val::Int(*d),
-            Kind::Num(d, ..) => Val::Num(*d),
+            Kind::Num(d, ..) | Kind::Percent(d, ..) => Val::Num(*d),
             Kind::Text(d) | Kind::Choice(d, _) | Kind::Color(d) => Val::Str((*d).into()),
         }
     }
@@ -55,20 +58,43 @@ struct Group {
     fields: &'static [Field],
 }
 
+/// Yalnızca bu yerleşimde etkili olan grup diğerlerinde devre dışı kalır
+const SCROLL: &str = "scroll";
+
+const LAYOUTS: &[(&str, &str)] =
+    &[("dwindle", "İkiye bölen"), ("master", "Ana pencere ve yığın"), (SCROLL, "Yana kayan")];
+
 const GROUPS: &[Group] = &[
     Group {
         sec: &["general"],
         title: "Genel",
         sub: "",
         fields: &[
-            f("layout", "Yerleşim", "Yeni pencerelerin nasıl döşeneceği", Kind::Choice("dwindle", &["dwindle", "master"])),
+            f("layout", "Yerleşim", "Yeni pencerelerin nasıl döşeneceği", Kind::Choice("dwindle", LAYOUTS)),
             f("gaps_in", "İç boşluk (px)", "Her pencerenin çevresindeki boşluk", Kind::Int(1, 0, 100, 1)),
             f("gaps_out", "Dış boşluk (px)", "Ekran kenarındaki boşluk", Kind::Int(10, 0, 200, 1)),
             f("border_size", "Kenarlık kalınlığı (px)", "", Kind::Int(1, 0, 20, 1)),
             f("workspaces", "Çalışma alanı sayısı", "", Kind::Int(10, 1, 100, 1)),
             f("focus_follows_mouse", "Odak fareyi izlesin", "", Kind::Bool(true)),
+            f(
+                "workspace_then_window",
+                "Alandan sonra pencere seç",
+                "SUPER basılıyken 2, sonra 4: 2. çalışma alanının 4. penceresi",
+                Kind::Bool(true),
+            ),
             f("background", "Arka plan rengi", "Duvar kağıdı yokken görünür", Kind::Color("#1e2326")),
         ],
+    },
+    Group {
+        sec: &["scroll"],
+        title: "Yana kayan yerleşim",
+        sub: "Yalnızca \"Yana kayan\" yerleşimde etkilidir. Sırayla geçilen genişlikler (widths) dosyadan düzenlenir.",
+        fields: &[f(
+            "column_width",
+            "Sütun genişliği (%)",
+            "Yeni pencerenin ekrana göre genişliği",
+            Kind::Percent(0.6667, 0.1, 1.0),
+        )],
     },
     Group {
         sec: &["colors"],
@@ -123,6 +149,7 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ("float", "Yüzen / döşeli", ""),
     ("fullscreen", "Tam ekran", ""),
     ("togglesplit", "Bölme yönünü değiştir", ""),
+    ("cyclewidth", "Sütun genişliğini değiştir", ""),
     ("pseudo", "Pseudo döşeme", ""),
     ("focus", "Odağı taşı", "left, right, up ya da down"),
     ("movewindow", "Pencereyi taşı", "left, right, up ya da down"),
@@ -171,6 +198,8 @@ struct Page {
     border: Cell<conf::BorderToggle>,
     /// Kenarlık kapalıyken devre dışı kalan renk grubu
     border_colors: RefCell<Option<adw::PreferencesGroup>>,
+    /// Yerleşim "scroll" değilken devre dışı kalan grup
+    scroll_group: RefCell<Option<adw::PreferencesGroup>>,
 }
 type P = Rc<Page>;
 
@@ -185,6 +214,7 @@ pub fn page(toast: impl Fn(&str) + 'static) -> gtk::Widget {
         generation: Cell::new(0),
         border: Cell::default(),
         border_colors: RefCell::new(None),
+        scroll_group: RefCell::new(None),
     });
     load(&p);
     watch(&p);
@@ -224,6 +254,7 @@ fn load(p: &P) {
     p.view.take();
     p.lists.borrow_mut().clear();
     p.border_colors.take();
+    p.scroll_group.take();
     let path = conf::path();
     let opened = match std::fs::read_to_string(&path) {
         Ok(text) => Session::open(&text),
@@ -313,6 +344,9 @@ fn form(p: &P) -> gtk::Widget {
             let on = p.session.borrow().as_ref().is_some_and(|s| border_width(s) > 0);
             group.set_sensitive(on);
             *p.border_colors.borrow_mut() = Some(group);
+        } else if g.sec == [SCROLL] {
+            *p.scroll_group.borrow_mut() = Some(group);
+            update_scroll(p);
         }
         if g.title == "İmleç" {
             for kind in [List::Output, List::Bind, List::Rule, List::Env, List::Startup] {
@@ -394,6 +428,14 @@ fn border_width(s: &Session) -> i64 {
     }
 }
 
+/// Yana kayan yerleşimin grubunu seçili yerleşime göre açar / kapatır
+fn update_scroll(p: &P) {
+    let on = p.session.borrow().as_ref().and_then(|s| conf::section(&s.doc, &["general"])).is_some_and(|g| text(g, "layout").trim() == SCROLL);
+    if let Some(g) = p.scroll_group.borrow().as_ref() {
+        g.set_sensitive(on);
+    }
+}
+
 /// Anahtar ile kalınlık satırını iki yönlü bağlar. Dosyaya yazan yalnızca kalınlık satırıdır.
 fn link_border(p: &P, on: &adw::SwitchRow, width: &adw::SpinRow) {
     let show = {
@@ -440,10 +482,17 @@ fn scalar_group(p: &P, g: &'static Group) -> adw::PreferencesGroup {
                 if let Err(e) = change(&p, |s| s.set(g.sec, fld.key, v, &fld.kind.default())) {
                     (p.toast)(&e);
                 }
+                if fld.key == "layout" {
+                    update_scroll(&p);
+                }
             }
         };
-        let sub = if fld.sub.is_empty() { "" } else { t(fld.sub) };
-        let row = scalar_row(&fld.kind, t(fld.title), sub, cur, set);
+        let mut sub = if fld.sub.is_empty() { String::new() } else { t(fld.sub).to_string() };
+        if let Some(raw) = conf::unreadable(tbl, fld.key, &def) {
+            // Satır varsayılanı gösterir; dosyadaki değer elle değiştirilene kadar durur
+            sub = tf("Dosyadaki değer geçersiz: {}", &[&glib::markup_escape_text(&raw)]);
+        }
+        let row = scalar_row(&fld.kind, t(fld.title), &sub, cur, set);
         group.add(&row);
         if let (true, Some(w)) = (fld.key == "border_size", row.downcast_ref::<adw::SpinRow>()) {
             link_border(p, &border, w);
@@ -466,15 +515,22 @@ fn scalar_row(kind: &Kind, title: &str, sub: &str, cur: Val, set: impl Fn(Val) +
         }
         (Kind::Num(_, lo, hi, step), Val::Num(v)) => {
             let r = spin(title, sub, v, *lo, *hi, *step, 2);
-            r.connect_value_notify(move |r| set(Val::Num(round2(r.value()))));
+            r.connect_value_notify(move |r| set(Val::Num(conf::snap(r.value(), v, 100.0))));
+            r.upcast()
+        }
+        (Kind::Percent(_, lo, hi), Val::Num(v)) => {
+            let r = spin(title, sub, v * 100.0, lo * 100.0, hi * 100.0, 1.0, 2);
+            r.connect_value_notify(move |r| set(Val::Num(conf::snap(r.value() / 100.0, v, 10_000.0))));
             r.upcast()
         }
         (Kind::Choice(_, opts), Val::Str(v)) => {
-            let mut names: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
+            let mut names: Vec<String> = opts.iter().map(|o| o.0.to_string()).collect();
+            let mut labels: Vec<String> = opts.iter().map(|o| format!("{} ({})", t(o.1), o.0)).collect();
             if !names.contains(&v) {
                 names.push(v.clone());
+                labels.push(v.clone());
             }
-            let strs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let strs: Vec<&str> = labels.iter().map(String::as_str).collect();
             let r = adw::ComboRow::builder()
                 .title(title)
                 .subtitle(sub)
@@ -523,10 +579,6 @@ fn scalar_row(kind: &Kind, title: &str, sub: &str, cur: Val, set: impl Fn(Val) +
 fn parse_color(s: &str) -> Option<gdk::RGBA> {
     let s = s.trim();
     s.starts_with('#').then(|| gdk::RGBA::parse(s).ok()).flatten()
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
 }
 
 fn spin(title: &str, sub: &str, v: f64, lo: f64, hi: f64, step: f64, digits: u32) -> adw::SpinRow {
@@ -887,7 +939,8 @@ fn rule_form(e: Option<&dyn TableLike>, idx: Option<usize>) -> Form {
     g.add(&app);
     g.add(&title);
     let g2 = adw::PreferencesGroup::builder().title(t("Uygulanacaklar")).build();
-    let opacity = spin(t("Opaklık"), "", num_of(e, "opacity", 1.0), 0.0, 1.0, 0.05, 2);
+    let old_opacity = num_of(e, "opacity", 1.0);
+    let opacity = spin(t("Opaklık"), "", old_opacity, 0.0, 1.0, 0.05, 2);
     let float = switch(e, "float", false, t("Yüzen aç"), "");
     let pin = switch(e, "pin", false, t("Sabitle"), t("Her çalışma alanında görünür"));
     let border = switch(e, "border", true, t("Kenarlık"), "");
@@ -912,7 +965,7 @@ fn rule_form(e: Option<&dyn TableLike>, idx: Option<usize>) -> Form {
             fields: vec![
                 str_field("app_id", &app),
                 str_field("title", &title),
-                field("opacity", Val::Num(round2(opacity.value())), Some(Val::Num(1.0))),
+                field("opacity", Val::Num(conf::snap(opacity.value(), old_opacity, 100.0)), Some(Val::Num(1.0))),
                 field("float", Val::Bool(float.is_active()), Some(Val::Bool(false))),
                 field("pin", Val::Bool(pin.is_active()), Some(Val::Bool(false))),
                 field("border", Val::Bool(border.is_active()), Some(Val::Bool(true))),
@@ -937,7 +990,8 @@ fn output_form(e: Option<&dyn TableLike>, idx: Option<usize>) -> Form {
     let g = adw::PreferencesGroup::builder().description(tf("Bağlı ekranlar: {}", &[&connectors().join(", ")])).build();
     let name = entry(t("Ad (\"*\" = tüm ekranlar)"), &text_of(e, "name", "*"));
     let mode = entry(t("Kip (preferred ya da 1920x1200@144)"), &text_of(e, "mode", "preferred"));
-    let scale = spin(t("Ölçek"), t("0: otomatik"), num_of(e, "scale", 0.0), 0.0, 4.0, 0.25, 2);
+    let old_scale = num_of(e, "scale", 0.0);
+    let scale = spin(t("Ölçek"), t("0: otomatik"), old_scale, 0.0, 4.0, 0.25, 2);
     let pos = entry(t("Konum (auto ya da 0x0)"), &text_of(e, "position", "auto"));
     g.add(&name);
     g.add(&mode);
@@ -964,7 +1018,7 @@ fn output_form(e: Option<&dyn TableLike>, idx: Option<usize>) -> Form {
             fields: vec![
                 field("name", Val::Str(n), None),
                 field("mode", Val::Str(m), Some(Val::Str("preferred".into()))),
-                field("scale", Val::Num(round2(scale.value())), Some(Val::Num(0.0))),
+                field("scale", Val::Num(conf::snap(scale.value(), old_scale, 100.0)), Some(Val::Num(0.0))),
                 field("position", Val::Str(ps), Some(Val::Str("auto".into()))),
             ],
         })
@@ -1094,6 +1148,95 @@ mod tests {
         assert!(known_keysym("Q") && known_keysym("XF86MonBrightnessUp") && !known_keysym("yoktus"));
     }
 
+    const CONFIG: &str = r##"# üst yorum
+[general]
+bilinmeyen = [1, 2]   # tanınmayan
+gaps_out = 1               # dış
+layout = "scroll"             # yerleşim
+workspace_then_window = true  # rakamlar
+
+# şerit
+[scroll]
+column_width = 0.6667         # oran
+widths = [0.5, 0.6667, 1.0]   # sırayla
+yeni = "x"
+
+[colors]
+active_border = "#a7c080"
+
+[input.touchpad]
+scroll_factor = 1.0
+
+[[bind]]
+key = "SUPER+W"
+action = "cyclewidth"
+"##;
+
+    /// Alanın şimdikinden farklı bir değeri
+    fn other(kind: &Kind, cur: &Val) -> Val {
+        match (kind, cur) {
+            (Kind::Choice(_, o), Val::Str(c)) => Val::Str(o.iter().find(|o| o.0 != c).unwrap().0.into()),
+            (Kind::Color(_), _) => Val::Str("#123456".into()),
+            (_, Val::Bool(b)) => Val::Bool(!b),
+            (_, Val::Int(i)) => Val::Int(i + 1),
+            (_, Val::Num(n)) => Val::Num(if *n == 0.5 { 0.6 } else { 0.5 }),
+            (_, Val::Str(s)) => Val::Str(format!("{s}x")),
+        }
+    }
+
+    /// Dokunulmayan dosya aynı kalır; her alanı tek tek değiştirmek yalnızca o satırı değiştirir.
+    fn check_every_field(src: &str, mut each: impl FnMut(&str, &str)) {
+        assert_eq!(Session::open(src).unwrap().doc.to_string(), src);
+        for g in GROUPS {
+            for fld in g.fields {
+                let def = fld.kind.default();
+                let mut s = Session::open(src).unwrap();
+                let tbl = conf::section(&s.doc, g.sec);
+                let present = tbl.is_some_and(|t| t.contains_key(fld.key));
+                let cur = conf::value(tbl, fld.key, &def);
+                s.set(g.sec, fld.key, cur.clone(), &def).unwrap();
+                assert!(!s.dirty(), "{}", fld.key);
+                let new = other(&fld.kind, &cur);
+                s.set(g.sec, fld.key, new.clone(), &def).unwrap();
+                let out = s.doc.to_string();
+                assert_eq!(conf::value(conf::section(&s.doc, g.sec), fld.key, &def), new);
+                let (a, b): (Vec<&str>, Vec<&str>) = (src.lines().collect(), out.lines().collect());
+                if present {
+                    assert_eq!(a.len(), b.len());
+                    let diff: Vec<_> = a.iter().zip(&b).filter(|(x, y)| x != y).collect();
+                    assert_eq!(diff.len(), 1, "{diff:?}");
+                    assert!(diff[0].1.starts_with(fld.key), "{diff:?}");
+                    let comment = |l: &str| l.split_once(" #").map(|c| c.1.to_string());
+                    if !matches!(fld.kind, Kind::Color(_)) {
+                        assert_eq!(comment(diff[0].0), comment(diff[0].1));
+                    }
+                } else {
+                    // Yalnızca ekleme: eski satırların hepsi aynı sırayla durur
+                    let mut it = b.iter();
+                    assert!(a.iter().all(|l| it.any(|x| x == l)), "{}\n{out}", fld.key);
+                }
+                each(&format!("{}.{}", g.sec.join("."), fld.key), &out);
+                s.set(g.sec, fld.key, cur, &def).unwrap();
+                assert_eq!(s.doc.to_string(), src);
+            }
+        }
+    }
+
+    #[test]
+    fn one_field_changes_one_line() {
+        check_every_field(CONFIG, |_, _| ());
+    }
+
+    /// Gerçek bir ayar dosyasının kopyasıyla aynı denetim; sonuçları TEMA_TEST_OUT dizinine yazar:
+    /// `TEMA_TEST_CONFIG=kopya.toml TEMA_TEST_OUT=dizin cargo test real_config -- --ignored`
+    #[test]
+    #[ignore]
+    fn real_config() {
+        let src = std::fs::read_to_string(std::env::var("TEMA_TEST_CONFIG").unwrap()).unwrap();
+        let out = std::path::PathBuf::from(std::env::var("TEMA_TEST_OUT").unwrap());
+        check_every_field(&src, |name, text| std::fs::write(out.join(format!("{name}.toml")), text).unwrap());
+    }
+
     /// Bu iki dosyadaki her arayüz metninin İngilizcesi tabloda olmalı
     #[test]
     fn all_strings_translated() {
@@ -1107,6 +1250,7 @@ mod tests {
             keys.extend([g.title, g.sub].map(String::from));
             keys.extend(g.fields.iter().flat_map(|f| [f.title, f.sub]).map(String::from));
         }
+        keys.extend(LAYOUTS.iter().map(|l| l.1.to_string()));
         keys.extend(ACTIONS.iter().flat_map(|a| [a.1, a.2]).map(String::from));
         keys.extend(["yüzen", "sabitlenmiş", "tam ekran"].map(String::from));
         let missing: Vec<&String> = keys.iter().filter(|k| !k.is_empty() && !crate::i18n::has(k)).collect();

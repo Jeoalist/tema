@@ -54,7 +54,7 @@ The Boot tab is saved separately with its own button, because the files belong t
 
 ## jelwindo
 
-Tema is also the settings app for the jelwindo Wayland compositor (`tema --page jelwindo`). The Jelwindo tab edits every section of `$XDG_CONFIG_HOME/jelwindo/config.toml`: general, colors, keyboard, mouse, touchpad, cursor, displays, shortcuts, window rules, environment and startup commands.
+Tema is also the settings app for the jelwindo Wayland compositor (`tema --page jelwindo`). The Jelwindo tab edits every section of `$XDG_CONFIG_HOME/jelwindo/config.toml`: general, scrolling layout, colors, keyboard, mouse, touchpad, cursor, displays, shortcuts, window rules, environment and startup commands.
 
 - **Shortcuts** — press *Capture*, then the keys. The key is stored by its unshifted name, so Turkish `i` and `ı` stay distinct (`SUPER+i`, `SUPER+idotless`).
 - Changes are written when you press *Save*. Comments, layout and unknown keys are kept, and the first write creates `config.toml.tema-bak`.
