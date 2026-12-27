@@ -23,6 +23,8 @@ enum Kind {
     Num(f64, f64, f64, f64),
     /// Dosyada 0..1 arası oran, ekranda yüzde. Varsayılan, alt sınır, üst sınır (oran olarak)
     Percent(f64, f64, f64),
+    /// Dosyada oran listesi, ekranda boşlukla ayrılmış yüzdeler. Varsayılan, alt sınır, üst sınır
+    Percents(&'static [f64], f64, f64),
     Text(&'static str),
     /// varsayılan, (config değeri, açıklama)
     Choice(&'static str, &'static [(&'static str, &'static str)]),
@@ -35,6 +37,7 @@ impl Kind {
             Kind::Bool(b) => Val::Bool(*b),
             Kind::Int(d, ..) => Val::Int(*d),
             Kind::Num(d, ..) | Kind::Percent(d, ..) => Val::Num(*d),
+            Kind::Percents(d, ..) => Val::Nums(d.to_vec()),
             Kind::Text(d) | Kind::Choice(d, _) | Kind::Color(d) => Val::Str((*d).into()),
         }
     }
@@ -88,13 +91,21 @@ const GROUPS: &[Group] = &[
     Group {
         sec: &["scroll"],
         title: "Yana kayan yerleşim",
-        sub: "Yalnızca \"Yana kayan\" yerleşimde etkilidir. Sırayla geçilen genişlikler (widths) dosyadan düzenlenir.",
-        fields: &[f(
-            "column_width",
-            "Sütun genişliği (%)",
-            "Yeni pencerenin ekrana göre genişliği",
-            Kind::Percent(0.6667, 0.1, 1.0),
-        )],
+        sub: "Yalnızca \"Yana kayan\" yerleşimde etkilidir.",
+        fields: &[
+            f(
+                "column_width",
+                "Sütun genişliği (%)",
+                "Yeni pencerenin ekrana göre genişliği",
+                Kind::Percent(0.6667, 0.1, 1.0),
+            ),
+            f(
+                "widths",
+                "Sırayla geçilen genişlikler (%), boşlukla ayır (ör. 50 66.67 100)",
+                "",
+                Kind::Percents(&[0.5, 0.6667, 1.0], 0.1, 1.0),
+            ),
+        ],
     },
     Group {
         sec: &["colors"],
@@ -129,6 +140,15 @@ const GROUPS: &[Group] = &[
             f("scroll_factor", "Kaydırma çarpanı", "", Kind::Num(1.0, 0.1, 10.0, 0.1)),
             f("disable_while_typing", "Yazarken devre dışı bırak", "", Kind::Bool(true)),
             f("workspace_swipe", "Üç parmakla çalışma alanı değiştir", "", Kind::Bool(true)),
+        ],
+    },
+    Group {
+        sec: &["xwayland"],
+        title: "X11 programları",
+        sub: "Steam ve eski oyunlar gibi X11 programları için; xwayland-satellite ve Xwayland kurulu olmalı.",
+        fields: &[
+            f("enabled", "X11 desteği", "Değişiklik sonraki oturumda geçerli olur", Kind::Bool(true)),
+            f("path", "xwayland-satellite komutu ya da yolu", "", Kind::Text("xwayland-satellite")),
         ],
     },
     Group {
@@ -521,6 +541,25 @@ fn scalar_row(kind: &Kind, title: &str, sub: &str, cur: Val, set: impl Fn(Val) +
         (Kind::Percent(_, lo, hi), Val::Num(v)) => {
             let r = spin(title, sub, v * 100.0, lo * 100.0, hi * 100.0, 1.0, 2);
             r.connect_value_notify(move |r| set(Val::Num(conf::snap(r.value() / 100.0, v, 10_000.0))));
+            r.upcast()
+        }
+        (Kind::Percents(_, lo, hi), Val::Nums(v)) => {
+            let r = entry(title, &conf::percents(&v));
+            if !sub.is_empty() {
+                r.set_tooltip_markup(Some(sub)); // EntryRow'da alt yazı yok
+                r.add_css_class("error");
+            }
+            let (lo, hi) = (*lo, *hi);
+            r.connect_changed(move |r| {
+                let new = conf::parse_percents(&r.text(), &v, lo, hi);
+                if new.is_some() {
+                    r.remove_css_class("error");
+                } else {
+                    r.add_css_class("error");
+                }
+                // Geçersizken dosyadaki değere dön: yarım yazılmış bir liste kaydedilmesin
+                set(Val::Nums(new.unwrap_or_else(|| v.clone())));
+            });
             r.upcast()
         }
         (Kind::Choice(_, opts), Val::Str(v)) => {
@@ -1180,6 +1219,7 @@ action = "cyclewidth"
             (_, Val::Bool(b)) => Val::Bool(!b),
             (_, Val::Int(i)) => Val::Int(i + 1),
             (_, Val::Num(n)) => Val::Num(if *n == 0.5 { 0.6 } else { 0.5 }),
+            (_, Val::Nums(_)) => Val::Nums(vec![0.25, 0.75]),
             (_, Val::Str(s)) => Val::Str(format!("{s}x")),
         }
     }

@@ -21,6 +21,10 @@ fn data_home() -> PathBuf {
 pub fn desktop_path() -> PathBuf {
     data_home().join("applications").join(format!("{APP_ID}.desktop"))
 }
+/// Menüdeki "Jelwindo Ayarları": Tema'yı doğrudan Jelwindo sayfasında açar
+fn jelwindo_desktop_path() -> PathBuf {
+    data_home().join("applications").join(format!("{APP_ID}.jelwindo.desktop"))
+}
 fn icon_path() -> PathBuf {
     data_home().join("icons/hicolor/scalable/apps").join(format!("{APP_ID}.svg"))
 }
@@ -40,14 +44,18 @@ fn current_exe() -> Option<PathBuf> {
     fs::canonicalize(&p).ok().or(Some(p))
 }
 
-fn desktop_entry(exe: &Path) -> String {
-    // Exec içinde boşluk vb. varsa tırnakla (Desktop Entry spesifikasyonu)
+/// Exec içinde boşluk vb. varsa tırnakla (Desktop Entry spesifikasyonu)
+fn quoted(exe: &Path) -> String {
     let exec = exe.display().to_string();
-    let exec = if exec.contains([' ', '"', '\'', '\\', '$', '`']) {
+    if exec.contains([' ', '"', '\'', '\\', '$', '`']) {
         format!("\"{}\"", exec.replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$"))
     } else {
         exec
-    };
+    }
+}
+
+fn desktop_entry(exe: &Path) -> String {
+    let exec = quoted(exe);
     format!(
         "[Desktop Entry]
 Type=Application
@@ -67,6 +75,45 @@ StartupWMClass={APP_ID}
     )
 }
 
+fn jelwindo_entry(exe: &Path) -> String {
+    let exec = quoted(exe);
+    format!(
+        "[Desktop Entry]
+Type=Application
+Name=Jelwindo Settings
+Name[tr]=Jelwindo Ayarları
+GenericName=Window Manager Settings
+GenericName[tr]=Pencere Yöneticisi Ayarları
+Comment=Layout, shortcuts, displays, input and window rules
+Comment[tr]=Yerleşim, kısayollar, ekranlar, klavye/fare ve pencere kuralları
+Exec={exec} --page jelwindo
+Icon={APP_ID}
+Terminal=false
+Categories=Settings;DesktopSettings;GTK;
+Keywords=jelwindo;wm;window;shortcut;keyboard;display;monitor;settings;ayar;kısayol;klavye;ekran;pencere;
+StartupNotify=true
+"
+    )
+}
+
+/// Kayıt var ve Exec'teki binary duruyor mu
+fn entry_ok(path: &Path) -> bool {
+    fs::read_to_string(path).ok().and_then(|c| exec_binary(&c)).is_some_and(|b| b.exists())
+}
+fn exec_binary(entry: &str) -> Option<PathBuf> {
+    let exec = entry.lines().find_map(|l| l.strip_prefix("Exec="))?;
+    let Some(rest) = exec.strip_prefix('"') else { return exec.split(' ').next().map(PathBuf::from) };
+    let (mut out, mut chars) = (String::new(), rest.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out.into()),
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
+    None
+}
+
 fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
     if fs::read_to_string(path).map(|c| c == content).unwrap_or(false) {
         return Ok(false);
@@ -82,6 +129,9 @@ fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
 fn install_entry(exe: &Path) -> Result<(), String> {
     write_if_changed(&icon_path(), ICON_SVG)?;
     write_if_changed(&desktop_path(), &desktop_entry(exe))?;
+    if crate::jelwindo::available() {
+        write_if_changed(&jelwindo_desktop_path(), &jelwindo_entry(exe))?;
+    }
     let _ = fs::remove_file(legacy_desktop());
     // Menü önbelleklerini tazele (yoksa sorun değil; fuzzel klasörü doğrudan okur)
     for (cmd, arg) in [("update-desktop-database", data_home().join("applications")), ("gtk-update-icon-cache", data_home().join("icons/hicolor"))] {
@@ -131,7 +181,7 @@ pub fn install() -> Result<Vec<String>, String> {
 /// `tema --uninstall`
 pub fn uninstall() -> Vec<String> {
     let mut done = Vec::new();
-    for p in [desktop_path(), legacy_desktop(), icon_path(), bin_path()] {
+    for p in [desktop_path(), jelwindo_desktop_path(), legacy_desktop(), icon_path(), bin_path()] {
         if fs::remove_file(&p).is_ok() {
             done.push(tf("silindi: {}", &[&p.display()]));
         }
@@ -149,13 +199,7 @@ pub fn ensure_entry() {
     if std::env::var_os("TEMA_NO_EXEC").is_some() {
         return;
     }
-    let path = desktop_path();
-    let ok = fs::read_to_string(&path)
-        .ok()
-        .and_then(|c| c.lines().find_map(|l| l.strip_prefix("Exec=").map(|s| s.trim_matches('"').replace("\\\"", "\"").to_string())))
-        .map(|exec| Path::new(&exec).exists())
-        .unwrap_or(false);
-    if ok {
+    if entry_ok(&desktop_path()) && (!crate::jelwindo::available() || entry_ok(&jelwindo_desktop_path())) {
         return;
     }
     // ~/.local/bin/tema varsa onu, yoksa şu an çalışan binary'i göster
@@ -172,5 +216,11 @@ mod tests {
     fn exec_quoting() {
         assert!(desktop_entry(Path::new("/home/a/.local/bin/tema")).contains("\nExec=/home/a/.local/bin/tema\n"));
         assert!(desktop_entry(Path::new("/home/a/İndirilenler/my tema")).contains("\nExec=\"/home/a/İndirilenler/my tema\"\n"));
+        assert!(jelwindo_entry(Path::new("/a/my tema")).contains("\nExec=\"/a/my tema\" --page jelwindo\n"));
+        for p in ["/home/a/.local/bin/tema", "/a/my tema", "/a/x$\"`\\y"] {
+            for e in [desktop_entry(Path::new(p)), jelwindo_entry(Path::new(p))] {
+                assert_eq!(exec_binary(&e), Some(PathBuf::from(p)));
+            }
+        }
     }
 }

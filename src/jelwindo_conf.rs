@@ -139,6 +139,7 @@ pub enum Val {
     Bool(bool),
     Int(i64),
     Num(f64),
+    Nums(Vec<f64>),
     Str(String),
 }
 
@@ -148,7 +149,8 @@ impl Val {
         match self {
             Val::Bool(_) => item.as_bool().map(Val::Bool),
             Val::Int(_) => item.as_integer().map(Val::Int),
-            Val::Num(_) => item.as_float().or_else(|| item.as_integer().map(|i| i as f64)).filter(|f| f.is_finite()).map(Val::Num),
+            Val::Num(_) => item.as_value().and_then(number).map(Val::Num),
+            Val::Nums(_) => item.as_array()?.iter().map(number).collect::<Option<_>>().map(Val::Nums),
             // jelwindo `arg = 3` gibi sayıları da metin sayar
             Val::Str(_) => item.as_str().map(str::to_string).or_else(|| item.as_integer().map(|i| i.to_string())).map(Val::Str),
         }
@@ -158,9 +160,14 @@ impl Val {
             Val::Bool(b) => (*b).into(),
             Val::Int(i) => (*i).into(),
             Val::Num(f) => (*f).into(),
+            Val::Nums(v) => Value::Array(v.iter().copied().collect()),
             Val::Str(s) => s.as_str().into(),
         }
     }
+}
+
+fn number(v: &Value) -> Option<f64> {
+    v.as_float().or_else(|| v.as_integer().map(|i| i as f64)).filter(|f| f.is_finite())
 }
 
 /// Tablodaki değer; yoksa ya da türü yanlışsa `def`
@@ -178,6 +185,29 @@ pub fn unreadable(tbl: Option<&dyn TableLike>, key: &str, def: &Val) -> Option<S
 /// GTK gösterdiği metni yeniden okur; daha hassas olan eski değer bu yüzden değişmesin.
 pub fn snap(shown: f64, old: f64, scale: f64) -> f64 {
     if (shown - old).abs() * scale <= 0.5 + 1e-6 { old } else { (shown * scale).round() / scale }
+}
+
+/// Oran listesinin ekrandaki yüzde yazımı: [0.5, 0.6667] → "50 66.67"
+pub fn percents(v: &[f64]) -> String {
+    v.iter().map(|n| ((n * 10_000.0).round() / 100.0).to_string()).collect::<Vec<_>>().join(" ")
+}
+
+/// `percents`in tersi; öğeler boşlukla ayrılır, sondaki virgül yok sayılır. "66,67" ondalıktır;
+/// "50,100" gibi virgülden sonra ikiden çok basamak ayraç sanılmış olabileceğinden kabul edilmez. `old`daki daha hassas değerler korunur.
+pub fn parse_percents(text: &str, old: &[f64], lo: f64, hi: f64) -> Option<Vec<f64>> {
+    let v = text
+        .split_whitespace()
+        .map(|w| {
+            let w = w.trim_end_matches([',', ';']);
+            if w.split_once(',').is_some_and(|(_, frac)| frac.len() > 2) {
+                return None;
+            }
+            let n = w.replace(',', ".").parse::<f64>().ok()? / 100.0;
+            let n = old.iter().map(|o| snap(n, *o, 10_000.0)).find(|s| old.contains(s)).unwrap_or(snap(n, f64::MAX, 10_000.0));
+            (lo..=hi).contains(&n).then_some(n)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!v.is_empty()).then_some(v)
 }
 
 pub fn section<'a>(doc: &'a DocumentMut, sec: &[&str]) -> Option<&'a dyn TableLike> {
@@ -1032,6 +1062,25 @@ opacity = 0.8
         assert_eq!(snap(0.6767, 0.666666, 10_000.0), 0.6767);
         assert_eq!(snap(1.33, 1.3333, 100.0), 1.3333);
         assert_eq!(snap(1.12, 1.125, 100.0), 1.125);
+    }
+
+    #[test]
+    fn percent_lists() {
+        let old = [0.5, 0.666666, 1.0];
+        assert_eq!(percents(&old), "50 66.67 100");
+        assert_eq!(parse_percents("50 66.67 100", &old, 0.1, 1.0).unwrap(), old);
+        assert_eq!(parse_percents("33.33, 66.67; 80", &old, 0.1, 1.0).unwrap(), [0.3333, 0.666666, 0.8]);
+        assert_eq!(parse_percents("50 66,67, 100", &old, 0.1, 1.0).unwrap(), old);
+        for bad in ["", "  ", "5", "101", "50 x", "50,100", "50,66,100", "50,6,7", "nan", "inf"] {
+            assert_eq!(parse_percents(bad, &old, 0.1, 1.0), None, "{bad}");
+        }
+        let src = "[scroll]\nwidths = [0.5, 1] # sırayla\n";
+        let mut ses = Session::open(src).unwrap();
+        let def = Val::Nums(vec![0.5]);
+        assert_eq!(value(section(&ses.doc, &["scroll"]), "widths", &def), Val::Nums(vec![0.5, 1.0]));
+        ses.set(&["scroll"], "widths", Val::Nums(vec![0.4, 1.0]), &def).unwrap();
+        assert_eq!(ses.doc.to_string(), "[scroll]\nwidths = [0.4, 1.0] # sırayla\n");
+        assert!(unreadable(section(&parse("w = [1, \"x\"]").unwrap(), &[]), "w", &def).is_some());
     }
 
     #[test]
